@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useRef } from 'react';
+import { io, Socket } from 'socket.io-client';
 
 interface Message {
   id: string;
@@ -14,105 +15,102 @@ export default function WebSocketDemo() {
   const [isConnected, setIsConnected] = useState(false);
   const [clientId, setClientId] = useState<string>('');
   const [connectedClients, setConnectedClients] = useState(0);
-  const intervalRef = useRef<NodeJS.Timeout | null>(null);
-  const messageCountRef = useRef<number>(0);
+  const [isMounted, setIsMounted] = useState(false);
+  const socketRef = useRef<Socket | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
+  // Handle client-side mounting
   useEffect(() => {
-    // Initialize connection
-    const initConnection = async () => {
-      try {
-        const response = await fetch('/api/socket');
-        const data = await response.json();
-        
-        if (data.status === 'connected') {
-          setClientId(data.clientId);
-          setIsConnected(true);
-          setConnectedClients(data.connectedClients);
-          const initialMessages = data.recentMessages || [];
-          setMessages(initialMessages);
-          messageCountRef.current = initialMessages.length;
-          
-          // Start polling for new messages
-          startPolling(data.clientId);
-        }
-      } catch (error) {
-        console.error('Failed to connect:', error);
-        setIsConnected(false);
-      }
-    };
-
-    initConnection();
-
-    return () => {
-      if (intervalRef.current) {
-        clearInterval(intervalRef.current);
-      }
-    };
+    setIsMounted(true);
   }, []);
+
+  useEffect(() => {
+    // Only initialize socket connection on client side after hydration
+    if (!isMounted) return;
+
+    // Initialize Socket.IO connection with WebSocket transport only
+    console.log('Initializing Socket.IO connection...');
+    const socket = io({
+      path: '/api/socket',
+      transports: ['polling', 'websocket'], // Allow both transports
+      forceNew: true, // Force a new connection
+      reconnectionAttempts: 5, // Try to reconnect 5 times
+      timeout: 20000, // Connection timeout in ms
+      autoConnect: true
+    });
+    console.log('Socket.IO client created:', socket);
+    socketRef.current = socket;
+
+    // Connection established
+    socket.on('connect', () => {
+      console.log('Connected to WebSocket server');
+      setIsConnected(true);
+      setClientId(socket.id ?? '');
+    });
+
+    // Connection closed
+    socket.on('disconnect', (reason) => {
+      console.log('Disconnected from WebSocket server:', reason);
+      setIsConnected(false);
+    });
+
+    // Connection error
+    socket.on('connect_error', (error) => {
+      console.error('Connection error:', error);
+      setIsConnected(false);
+    });
+
+    // Server error
+    socket.on('error', (error) => {
+      console.error('Socket error:', error);
+    });
+
+    // Reconnect attempt
+    socket.on('reconnect_attempt', (attemptNumber) => {
+      console.log('Reconnection attempt:', attemptNumber);
+    });
+
+    // Reconnect error
+    socket.on('reconnect_error', (error) => {
+      console.error('Reconnection error:', error);
+    });
+
+    // Receive initial messages
+    socket.on('recent-messages', (initialMessages: Message[]) => {
+      console.log('Received recent messages:', initialMessages);
+      setMessages(initialMessages);
+    });
+
+    // Receive new messages
+    socket.on('new-message', (newMessage: Message) => {
+      console.log('Received new message:', newMessage);
+      setMessages(prev => [...prev, newMessage]);
+    });
+
+    // Update connected client count
+    socket.on('client-count', (count: number) => {
+      console.log('Client count updated:', count);
+      setConnectedClients(count);
+    });
+
+    // Clean up on unmount
+    return () => {
+      socket.disconnect();
+    };
+  }, [isMounted]);
 
   // Scroll to bottom when new messages arrive
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
 
+  const sendMessage = () => {
+    if (!socketRef.current || !inputMessage.trim()) return;
 
-  const startPolling = (id: string) => {
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current);
-    }
-    
-    intervalRef.current = setInterval(async () => {
-      try {
-        const response = await fetch('/api/socket', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ 
-            clientId: id, 
-            lastMessageCount: messageCountRef.current 
-          })
-        });
-        
-        const data = await response.json();
-        
-        if (data.messages && data.messages.length > 0) {
-          setMessages(prev => {
-            const updated = [...prev, ...data.messages];
-            messageCountRef.current = updated.length;
-            return updated;
-          });
-        }
-        
-        setConnectedClients(data.connectedClients || 0);
-      } catch (error) {
-        console.error('Polling error:', error);
-        setIsConnected(false);
-      }
-    }, 1000); // Poll every second
-  };
-
-  const sendMessage = async () => {
-    if (!clientId || !inputMessage.trim()) return;
-
-    try {
-      const response = await fetch('/api/socket', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ 
-          message: inputMessage, 
-          clientId 
-        })
-      });
-
-      const data = await response.json();
-      
-      if (data.success) {
-        setInputMessage('');
-        // The message will appear via polling
-      }
-    } catch (error) {
-      console.error('Failed to send message:', error);
-    }
+    console.log('Sending message:', inputMessage);
+    // Emit message to server
+    socketRef.current.emit('send-message', inputMessage);
+    setInputMessage('');
   };
 
   const handleKeyPress = (e: React.KeyboardEvent) => {
@@ -120,6 +118,20 @@ export default function WebSocketDemo() {
       sendMessage();
     }
   };
+
+  // Prevent hydration mismatch by not rendering until mounted
+  if (!isMounted) {
+    return (
+      <div className="max-w-2xl mx-auto bg-white dark:bg-gray-800 rounded-xl shadow-xl overflow-hidden">
+        <div className="bg-blue-600 dark:bg-blue-700 px-6 py-4">
+          <h2 className="text-xl font-semibold text-white">Chat Room</h2>
+        </div>
+        <div className="h-96 flex items-center justify-center">
+          <div className="text-gray-500 dark:text-gray-400">Loading...</div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="max-w-2xl mx-auto bg-white dark:bg-gray-800 rounded-xl shadow-xl overflow-hidden">
@@ -167,8 +179,8 @@ export default function WebSocketDemo() {
                   <div className="text-sm">{msg.message}</div>
                   <div className={`text-xs mt-1 ${
                     msg.id === clientId ? 'text-blue-100' : 'text-gray-500 dark:text-gray-400'
-                  }`}>
-                    {new Date(msg.timestamp).toLocaleTimeString()}
+                  }`} suppressHydrationWarning>
+                    {isMounted ? new Date(msg.timestamp).toLocaleTimeString() : ''}
                   </div>
                 </div>
               </div>
